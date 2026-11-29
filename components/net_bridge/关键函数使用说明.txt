@@ -1,0 +1,309 @@
+================================================================================
+USB 网卡（NCM）桥接 —— 关键函数使用说明
+================================================================================
+适用：ESP-IDF v5.3.5 / esp_tinyusb ~2.2.0 / ESP32-S3
+本文档配合 usb_ncm_bridge.c、usb_ncm_bridge_web.c 阅读。
+
+本方案整体思路：不做二层桥接，做 L3 转发 + NAT。
+  USB 网卡(192.168.7.0/24) 是 LAN 侧，Wi-Fi(STA) 是 WAN 侧，
+  ESP 在中间用 lwip 转发、用 NAPT 改写地址端口。
+
+--------------------------------------------------------------------------------
+0. 动手前必须做的事（否则编译/功能都不生效）
+--------------------------------------------------------------------------------
+在 sdkconfig 里（或由 sdkconfig.defaults 重新生成）打开：
+
+  CONFIG_TINYUSB_NET_MODE_NCM=y     # 关掉 NET_MODE_NONE；不开这个 tinyusb_net.h 整个是空的
+  CONFIG_LWIP_IP_FORWARD=y          # 允许 lwip 跨网卡转发
+  CONFIG_LWIP_IPV4_NAPT=y           # 启用 NAT（注意 v5.3.5 是 NAPT，不是 NAT）
+
+改 sdkconfig.defaults 后必须让 sdkconfig 重新生成（旧 sdkconfig 优先级更高，
+会把值盖住）：删掉/改名 sdkconfig 再 idf.py build，或直接用 idf.py menuconfig 勾选。
+
+
+================================================================================
+一、tinyusb_net：USB 侧的裸收发包
+================================================================================
+头文件：esp_tinyusb/include/tinyusb_net.h
+【注意】整个头文件被 #if (CONFIG_TINYUSB_NET_MODE_NONE != 1) 包裹，没选 NCM/RNDIS
+        时里面什么都没有，函数也不存在。
+
+  esp_err_t tinyusb_net_init(const tinyusb_net_config_t *cfg);
+
+    注册回调，必须在 tinyusb_driver_install() 之后调用。
+    cfg 关键字段：
+      .mac_addr[6]        必须填！全 0 会被主机拒绝（本组件用 eFuse MAC 加本地管理位）
+      .on_recv_callback   收到电脑发来的帧时调用
+      .free_tx_buffer     异步发送完成（或被丢弃）后释放缓冲
+      .user_context       原样传回给上面两个回调
+
+  esp_err_t tinyusb_net_send_async(void *buffer, uint16_t len, void *buff_free_arg);
+
+    异步发送：入队后立即返回，实际发送在 tinyusb 任务里做。
+    buffer 必须在真正发送前保持有效 → 所以要 malloc 一份拷贝。
+    发送完成后会回调 free_tx_buffer(buff_free_arg, ctx)，
+    本项目把 buff_free_arg 传成同一块堆内存，回调里 free 掉即可。
+    返回 ESP_OK 只代表“入队成功”，不代表 USB 真的发出去了。
+
+  esp_err_t tinyusb_net_send_sync(void *buffer, uint16_t len,
+                                  void *buff_free_arg, TickType_t timeout);
+
+    同步版，会阻塞等待发送完成。首个同步发送会额外分配信号量/事件组。
+
+  void tinyusb_net_deinit(void);
+
+★ buffer 生命周期（最容易踩的坑）：
+  - 收：esp_tinyusb 的 tud_network_recv_cb() 是「先调用你的 rx_cb，紧接着调用
+    tud_network_recv_renew() 复用那块 src 缓冲」。所以回调一返回 buffer 就失效，
+    **必须 memcpy**，不能把 buffer 直接交给 lwip。
+  - 发：异步发送要等 free_tx_buffer 回调才能释放，不能发完马上 free。
+
+
+================================================================================
+二、把 tinyusb_net 接到 esp_netif：自写驱动 glue
+================================================================================
+官方没有 USB 网卡的 esp_netif 适配，必须自己写。结构照抄 IDF 的
+components/esp_eth/src/esp_eth_netif_glue.c。
+
+  esp_err_t esp_netif_receive(esp_netif_t *netif, void *buffer, size_t len, void *eb);
+      驱动把收到的以太网帧“喂”给 lwip。成功后缓冲区归 lwip 所有，
+      用完 lwip 会调用 driver_free_rx_buffer 释放。
+
+  esp_err_t esp_netif_transmit(esp_netif_t *netif, void *data, size_t len);
+      反向：lwip 要发包时会调用驱动里注册的 transmit 回调（本项目是 usb_ncm_transmit）。
+      （这个函数一般不用自己调，知道它是 lwip 的出包路径即可。）
+
+  esp_err_t esp_netif_set_driver_config(esp_netif_t *netif,
+                                        const esp_netif_driver_ifconfig_t *cfg);
+      绑定驱动三件套：
+        .handle                —— 会作为第一个参数 h 传给下面两个回调（本项目传 glue）
+        .transmit              —— lwip 出包
+        .driver_free_rx_buffer —— 释放收包缓冲
+
+  esp_err_t esp_netif_set_mac(esp_netif_t *netif, uint8_t mac[]);
+
+  注册流程（三步）：
+    1) esp_netif_new(&cfg)             创建 netif（此时 driver 可为 NULL）
+    2) esp_netif_attach(netif, glue)   → 触发 glue->base.post_attach(netif, glue)
+    3) 在 post_attach 里调 esp_netif_set_driver_config() + esp_netif_set_mac()
+
+★ glue 结构体里的 esp_netif_driver_base_t base 必须是【第一个字段】，
+  esp_netif_attach() 依赖这个内存偏移。
+
+
+================================================================================
+三、netif / DHCP / DNS / NAT
+================================================================================
+头文件：components/esp_netif/include/esp_netif.h、esp_netif_defaults.h
+
+【创建 netif】
+  esp_netif_config_t cfg = ESP_NETIF_DEFAULT_ETH();   // 用 lwip 以太网协议栈
+  esp_netif_inherent_config_t base = ESP_NETIF_INHERENT_DEFAULT_ETH();
+  base.if_key  = "USB_NCM";
+  base.if_desc = "usb_ncm";
+  base.flags   = ESP_NETIF_DHCP_SERVER | ESP_NETIF_FLAG_AUTOUP | ESP_NETIF_DEFAULT_ARP_FLAGS;
+  base.ip_info = &s_usb_ip_info;   // 静态 IP 192.168.7.1/24（必须是长期有效内存！）
+  base.route_prio = 10;            // 取低值，默认路由留给 Wi-Fi
+  cfg.base = &base;
+  esp_netif_t *netif = esp_netif_new(&cfg);
+
+  ★ 为什么不用 ETH 默认的 DHCP_CLIENT？
+    ETH 默认 flags 是 ESP_NETIF_DHCP_CLIENT，而 DHCP 服务器相关的 API 在
+    ESP_NETIF_DHCP_CLIENT 的 netif 上会被判为非法参数。我们要当“服务器”，
+    所以 flags 必须设成 ESP_NETIF_DHCP_SERVER。
+
+【拉起 netif】
+  esp_netif_action_start(netif, NULL, 0, NULL);
+  带 ESP_NETIF_FLAG_AUTOUP 时会 netif_set_up + netif_set_link_up；
+  带 ESP_NETIF_DHCP_SERVER 时会顺带把 DHCP 服务器启动起来
+  （见 esp_netif_lwip.c 的 esp_netif_start_api）。所以这一个调用就够了。
+
+【DHCP 服务器地址池】—— 用 dhcps_lease_t + ESP_NETIF_REQUESTED_IP_ADDRESS
+  #include "dhcpserver/dhcpserver.h"   // dhcps_lease_t 定义在这里
+
+  dhcps_lease_t lease = {
+      .enable   = true,
+      .start_ip = { .addr = ESP_IP4TOADDR(192, 168, 7, 2)  },
+      .end_ip   = { .addr = ESP_IP4TOADDR(192, 168, 7, 11) },
+  };
+  esp_netif_dhcps_option(netif, ESP_NETIF_OP_SET,
+                         ESP_NETIF_REQUESTED_IP_ADDRESS, &lease, sizeof(lease));
+
+  ⚠ 原方案文档里写的 ESP_NETIF_DHCPS_LEASE_START / _LEASE_END /
+    _DNS_SERVER 这三个名字在 IDF 里【根本不存在】，照着写会编译报未定义。
+    正确做法就是上面这样：地址池用 REQUESTED_IP_ADDRESS + dhcps_lease_t。
+    不设也行 —— lwip 会按网段自动算池（本网段是 192.168.7.2~7.101）。
+
+  ⚠ 【调用时机】esp_netif->dhcps 句柄是在 esp_netif_action_start() 内部
+    （esp_netif_lwip_add() 里）才 dhcps_new() 出来的。所以在 action_start 之前
+    调 esp_netif_dhcps_option() 只会拿到 ESP_ERR_ESP_NETIF_IF_NOT_READY。
+    正确顺序（与官方 examples/wifi/softap_sta 的 softap_set_dns_addr() 一致）：
+
+        esp_netif_action_start(netif, NULL, 0, NULL);   // 先起来，dhcps 才存在
+        esp_netif_dhcps_stop(netif);                    // 停（改配置要求未启动）
+        esp_netif_dhcps_option(netif, ..., ...);        // 改地址池
+        esp_netif_dhcps_option(netif, ..., ...);        // 改 DNS 开关
+        esp_netif_set_dns_info(netif, ...);             // 改 DNS 地址
+        esp_netif_dhcps_start(netif);                   // 再启动
+
+【下发 DNS 给电脑】
+  // (a) 打开“下发 DNS”这个布尔开关（它不是地址！）
+  uint8_t offer_dns = 1;
+  esp_netif_dhcps_option(netif, ESP_NETIF_OP_SET,
+                         ESP_NETIF_DOMAIN_NAME_SERVER, &offer_dns, sizeof(offer_dns));
+
+  // (b) 真正的 DNS 地址要用 esp_netif_set_dns_info()
+  esp_netif_dns_info_t dns = { 0 };
+  dns.ip.type            = ESP_IPADDR_TYPE_V4;
+  dns.ip.u_addr.ip4.addr = ESP_IP4TOADDR(8, 8, 8, 8);
+  esp_netif_set_dns_info(netif, ESP_NETIF_DNS_MAIN, &dns);
+
+  原理：对 flags 含 ESP_NETIF_DHCP_SERVER 的 netif，esp_netif_set_dns_info()
+  内部会转调 dhcps_dns_setserver_by_type()，把地址写进要下发的 DNS 选项
+  （需要 CONFIG_LWIP_DHCPS_ADD_DNS=y，本项目默认已开）。
+  这也是 IDF 官方 examples/wifi/softap_sta 里 softap_set_dns_addr() 的做法。
+
+【获取 Wi-Fi(WAN) 侧 netif】
+  esp_netif_t *wifi = wifi_manager_get_netif();
+  ⚠ 不要自己写 esp_netif_get_handle_from_ifkey("WIFI_STA_DEF")：
+    那个 if_key 是 thorrak/esp_wifi_config 的内部实现细节，库升级改了就会
+    静默返回 NULL（表现为"WAN 侧没配好、电脑上不了网"，很难查）。
+    统一走 wifi_manager_get_netif()，知识收拢在 wifi_manager 内部。
+    （实现里优先用 IP 事件自带的 e->esp_netif，取不到才按 if_key 兜底查一次并缓存）
+
+【默认网卡 —— 决定转发走哪个口】
+  esp_netif_set_default_netif(wifi);
+  目的地址不在本网段的包会从 default netif 出去。必须设成 Wi-Fi，
+  否则从 USB 网卡进来的上网包会被原样送回电脑，形成死循环。
+
+【NAT（NAPT）】★ 方向最容易搞反
+  esp_err_t esp_netif_napt_enable(esp_netif_t *netif);
+  esp_err_t esp_netif_napt_disable(esp_netif_t *netif);
+
+  ⚠ 要开在【LAN 侧】——本方案就是 USB 网卡，不是 Wi-Fi！
+    依据是 IDF 官方 examples/wifi/softap_sta/main/softap_sta.c：
+        esp_netif_set_default_netif(esp_netif_sta);   // STA 设为默认网卡
+        esp_netif_napt_enable(esp_netif_ap);          // NAPT 开在 AP 侧（LAN）
+    原方案文档写成“对 WAN(Wi-Fi)使能”是反的。
+    依赖 CONFIG_LWIP_IP_FORWARD=y + CONFIG_LWIP_IPV4_NAPT=y，否则返回不支持。
+
+【DNS 随 Wi-Fi 变化刷新】
+  监听 IP_EVENT / IP_EVENT_STA_GOT_IP，事件里：
+    esp_netif_get_dns_info(wifi, ESP_NETIF_DNS_MAIN, &dns);
+    if (!ESP_IP_IS_ANY(dns.ip))
+        esp_netif_set_dns_info(usb_netif, ESP_NETIF_DNS_MAIN, &dns);
+
+
+================================================================================
+四、配网相关：thorrak/esp_wifi_config
+================================================================================
+头文件：managed_components/thorrak__esp_wifi_config/include/esp_wifi_config.h
+
+  esp_err_t wifi_cfg_scan(wifi_scan_result_t *results, size_t max_count, size_t *count);
+      扫描附近 Wi-Fi，用于页面里的下拉框。阻塞操作。
+
+  esp_err_t wifi_cfg_add_network(const wifi_network_t *network);
+      wifi_network_t { char ssid[33]; char password[64]; uint8_t priority; }
+      已存在同名网络时返回 ESP_ERR_INVALID_STATE（此时改用 wifi_cfg_update_network）。
+
+  esp_err_t wifi_cfg_update_network(const wifi_network_t *network);
+      按 SSID 更新已有网络（比如改密码）。
+
+  esp_err_t wifi_cfg_connect(const char *ssid);
+      开始连接。传 NULL = 按优先级自动连。返回 ESP_OK 只代表“开始连”，
+      不代表已连上，要另外查状态。
+
+  esp_err_t wifi_cfg_get_status(wifi_status_t *status);
+      status.state: WIFI_STATE_DISCONNECTED / CONNECTING / CONNECTED
+      status 里还有 ssid / ip / rssi / gateway 等，直接用于 /status 接口。
+
+  httpd_handle_t wifi_cfg_get_httpd(void);
+      取它已经起好的 httpd（enable_ap=true 时自动创建，监听 80 端口、绑定
+      INADDR_ANY）。① 80 端口只能有一个 server，所以要复用；② 拿到 NULL 才自建。
+
+
+================================================================================
+五、配网界面 —— 直接用 esp_wifi_config 自带的 Web UI
+================================================================================
+本组件【不再提供自己的配网页】（曾经的 usb_ncm_bridge_web.c 已删除）。
+
+为什么删掉：
+  thorrak/esp_wifi_config 在 wifi_cfg_init() 时就自己起了：
+    - 一个监听 80 端口、绑定 INADDR_ANY 的 httpd
+    - 它自己的配网 UI（GET /）和 REST API（GET/POST /api/wifi/...）
+
+  而 esp_http_server 对同一个 URI 是「先注册者优先」。库的处理器注册得比我们早，
+  所以我们再注册一个 "/" 也永远不会被调用 —— 用户看到的仍是库的页面。
+
+  （一个很反直觉的旁证：之前库初始化失败、它的 httpd 没起来时，
+    我们自己的页面反而能正常显示。等库修好，页面就被「抢」走了。）
+
+  所以直接用库自带的，功能完整：扫描 / 连接 / 状态 / AP 配置都有。
+
+访问地址（同一个 httpd，两个网卡都能到）：
+    USB 网卡 : http://192.168.7.1
+    SoftAP   : http://192.168.4.1     ← 只插 UART 线时也能用它配网
+
+如果将来确实要换成自定义页面，可选：
+    a) 把自定义页注册到独立路径（如 /local）—— 最简单，不与库冲突
+    b) 先 httpd_unregister_uri_handler() 摘掉库的 "/"，再注册自己的 —— 较脆弱
+
+
+================================================================================
+五点五、【重要】esp_wifi_config 的初始化前置条件（踩过的坑）
+================================================================================
+thorrak/esp_wifi_config 建立在 thorrak/esp_bus 事件总线之上。
+【必须】按下面的顺序初始化，缺一不可：
+
+    1) nvs_flash_init()        // 配网凭据存在 NVS 里
+    2) esp_bus_init()          // ★ 最容易漏的一步
+    3) (可选) esp_bus_sub(...) 订阅事件
+    4) wifi_cfg_init(&cfg)
+
+漏掉 esp_bus_init() 的后果（本项目实测踩过）：
+    E wifi_cfg: esp_bus not initialized. Call esp_bus_init() first.
+    E wifi_manager: wifi_cfg_init failed: ESP_ERR_INVALID_STATE
+
+  → 整个配网库处于「未初始化」状态，wifi_cfg_add_network() / wifi_cfg_connect()
+    会静默失败。表现是：网页上点「连接」→ 状态闪一下 → 又回到未连接，
+    而且凭据根本存不进 NVS（下次启动日志里 networks configured = 0）。
+
+  组件依赖也要显式加 esp_bus —— 它是 esp_wifi_config 的 PRIV_REQUIRES，
+  不会自动传递到我们这边。
+
+
+================================================================================
+六、整体初始化顺序（main.c）
+================================================================================
+  usb_storage_init();        // 1. 装 TinyUSB 驱动 + MSC/CDC
+  wifi_manager_init();         // 2. NVS + esp_bus + 事件循环 + Wi-Fi STA
+  usb_ncm_bridge_init(NULL);   // 3. tinyusb_net + USB netif + DHCP + NAT
+
+  其中 tinyusb_net_init() 必须晚于 tinyusb_driver_install()（即第 3 步晚于第 1 步）；
+  esp_netif_init()/事件循环必须早于创建 netif（第 2 步早于第 3 步）。
+
+  wifi_manager_init() 内部的顺序（见五点五节）：
+      nvs_flash_init() → esp_bus_init() → wifi_cfg_init()
+
+
+================================================================================
+七、分阶段验证建议
+================================================================================
+  1) 识别：插上电脑，看是否出现「USB 以太网/移动宽带」网卡，ipconfig 有无 192.168.7.x
+  2) DHCP：确认电脑自动拿到 192.168.7.2 ~ 7.11 的地址
+  3) 回环：电脑 ping 192.168.7.1 能通（验证 glue 收包 + lwip 回包）
+  4) 配网页：浏览器打开 http://192.168.7.1 出现配置表单
+  5) 上网：Wi-Fi 连上真实 AP 后，电脑通过 USB 网卡访问外网
+
+  实测结果（U盘 + 网卡模式，sdkconfig.mode-msc-ncm）：
+      1) ✅ 识别为 Espressif Systems USB net，Up
+      2) ✅ 电脑拿到 192.168.7.2/24（网关 192.168.7.1，DNS 8.8.8.8）
+      3) ✅ ping 4/4，0% 丢包
+      4) ✅ HTTP 200（库自带的配网 UI）
+      5) ✅ ESP 连上真实 AP 并拿到 IP；NAPT 已在 USB 网卡上开启
+         （NAPT 那两条 "napt disabled on esp_netif" 警告是无害的：启用时会
+           先把其它网卡上的 NAPT 关掉，这是 "NAPT 只能对一个接口" 的强制实现）
+
+  说明：纯 USB 网卡插入后 Windows 不会自动弹浏览器，需要手动输入
+        http://192.168.7.1（网关就是它）。
+================================================================================

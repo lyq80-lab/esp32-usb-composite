@@ -1,0 +1,87 @@
+# USB Composite (MSC U盘 + CDC 虚拟串口) 需要同时开启 MSC 和 CDC
+CONFIG_TINYUSB_MSC_ENABLED=y
+CONFIG_TINYUSB_CDC_ENABLED=y
+# MSC FIFO 必须 >= wear_levelling 扇区大小(4096)，否则驱动直接返回 ESP_ERR_NOT_SUPPORTED
+CONFIG_TINYUSB_MSC_BUFSIZE=4096
+
+# ==================== USB 网卡 (NCM) ====================
+# 让电脑把 ESP32-S3 识别成一张免驱网卡。
+# 这是一个 choice（三选一：ECM_RNDIS / NCM / NONE），选中 NCM 会自动取消 NONE。
+# 【重要】不开这一项，esp_tinyusb 的 tinyusb_net.h 整个头文件是空的，
+#         所有 tinyusb_net_* 函数都不存在，组件编译必然失败。
+#         想用 RNDIS 的老 Windows 可改成 CONFIG_TINYUSB_NET_MODE_ECM_RNDIS=y
+CONFIG_TINYUSB_NET_MODE_NCM=y
+
+# ==================== lwip 转发 + NAT ====================
+# 允许 lwip 在不同网卡之间转发数据包（USB 网卡 <-> Wi-Fi）
+CONFIG_LWIP_IP_FORWARD=y
+# 启用 NAT(NAPT)。esp_netif_napt_enable() 依赖它。
+# 【注意】v5.3.5 里的名字是 LWIP_IPV4_NAPT，不是 LWIP_IPV4_NAT，别写错。
+CONFIG_LWIP_IPV4_NAPT=y
+
+# ==================== LVGL 中文字体 ====================
+# 主菜单滚轮的图标/箭头使用 Montserrat 28（包含 LV_SYMBOL_*）
+CONFIG_LV_FONT_MONTSERRAT_20=y
+CONFIG_LV_FONT_MONTSERRAT_28=y
+CONFIG_LV_FONT_MONTSERRAT_32=y
+# 使用 lv_font_conv 从 SimHei 生成的 GB2312 一级常用字（3755 字）+ ASCII 字体：
+#   components/LCD/font/lv_font_cjk_16.c
+# 不再启用 LVGL 自带的 Source Han Sans 子集（它只含 1187 字，缺少“乐/设”等）。
+# 该字体会让 app 变大，因此 partitions.csv 的 factory 分区已扩到 3MB。
+
+# ==================== FATFS 长文件名 + UTF-8 ====================
+# MP3 菜单需要读取 /udisk/MUSIC 下的中文长文件名。
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_MAX_LFN=255
+CONFIG_FATFS_CODEPAGE_936=y
+CONFIG_FATFS_CODEPAGE=936
+CONFIG_FATFS_API_ENCODING_UTF_8=y
+
+# ==================== PSRAM（板载 8MB Octal PSRAM）====================
+# MP3 解码器（Helix）需要约 26KB 连续内存，内部 RAM 在 WiFi/LVGL/USB
+# 全部开启后只剩约 12KB，因此必须启用 PSRAM 并让较大分配落到 PSRAM。
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_BOOT_INIT=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_TYPE_AUTO=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+# 小于这个值的普通分配走内部 RAM，其余走 PSRAM。
+# 调小（4096→1024）能让更多小对象落 PSRAM，给 DMA 腾内部 RAM。
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
+# 允许 WiFi/LWIP 的收发缓冲放 PSRAM（约省 20~40KB 内部 RAM）
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+# 预留 64KB 内部 RAM 专门给 DMA / 内部专用分配。
+# 这是关键：SD 卡读、WiFi DMA 只能从内部 RAM 拿内存，
+# 不预留的话正常分配会把内部 RAM 吃光，出现
+# "esp_dma_capable_malloc: Not enough heap memory" + "sdmmc_read_blocks failed"。
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
+
+# 使用自定义分区表（含 storage fat 分区），芯片实际为 16MB Flash
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+
+# ==================== MQTT / TLS 内存 ====================
+# OneNET MQTT 走 TLS 需要 mbedtls 上下文（几十 KB）。内部 RAM 只剩 KB 级，
+# 所以把 mbedtls 的分配挪到 PSRAM，并把 TLS 记录缓冲从 16KB 缩到 4KB
+# （MQTT 报文 ≤1KB，4KB 够用）。不这样改大概率 OOM。
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=4096
+
+# WiFi 收发包缓冲下调，给 TLS/MQTT 腾内部 RAM。
+# 代价：USB 网卡（NCM）大流量转发时吞吐下降，MQTT 场景无感。
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+
+# ==================== 注意 ====================
+# 这些是“默认值”，只在【生成 sdkconfig 时】生效。
+# 你现有的 sdkconfig 里已经写死了 CONFIG_TINYUSB_NET_MODE_NONE=y 等旧值，
+# 旧值优先级更高，所以改完本文件后必须让 sdkconfig 重新生成才会生效：
+#     idf.py fullclean        # 可选
+#     删除（或改名备份）项目根目录的 sdkconfig
+#     idf.py build            # 会依据本文件重新生成 sdkconfig
+# 或者直接用 idf.py menuconfig 手动勾选，效果等价。

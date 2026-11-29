@@ -1,0 +1,59 @@
+/* 全局样式：与 Element Plus 后台的浅色风格保持一致 */
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei',
+    'PingFang SC', sans-serif;
+  background-color: #f0f2f5;
+  color: #303133;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 卡片统一去掉多余阴影，跟参考项目一致 */
+.el-card {
+  border-radius: 8px;
+}
+
+.page {
+  padding: 16px;
+}
+
+.mb-16 {
+  margin-bottom: 16px;
+}
+
+/* 手机：内边距收窄，卡片之间再紧一点 */
+@media (max-width: 768px) {
+  .page {
+    padding: 10px;
+  }
+
+  .mb-16 {
+    margin-bottom: 10px;
+  }
+
+  .el-card__body {
+    padding: 14px;
+  }
+}
+
+/* 只读数值：读不到时用红色外框 */
+.abnormal {
+  border-color: #f56c6c !important;
+  background-color: #fef0f0 !important;
+}
+
+.abnormal .metric__value {
+  color: #f56c6c !important;
+  font-size: 18px !important;
+}

@@ -1,0 +1,16 @@
+dependencies:
+  # LCD屏幕依赖
+  waveshare/esp_lcd_st7735: ^1.0.0
+  # 图形界面依赖
+  espressif/esp_lvgl_port: ^2.3.0
+  lvgl/lvgl: ^9
+  # 温湿度传感器依赖
+  esp-idf-lib/dht: ^1.2.0
+  # msc和ncm的依赖
+  espressif/esp_tinyusb:
+    version: ~2.2.0
+  # 网络配置依赖
+  thorrak/esp_wifi_config: '*'
+  idf: ^5.0
+  chmorgan/esp-libhelix-mp3: ^1.0.3
+  espressif/esp-sr: ==1.9.5

@@ -1,0 +1,6 @@
+# 本机数据文件（含服务口令 + 所有设备的密钥），不要提交
+devices.json
+
+# 依赖与构建产物
+node_modules/
+dist/

@@ -1,0 +1,18 @@
+{
+  "server": {
+    "port": 8080,
+    "web_pass": ""
+  },
+  "activeId": "dev1",
+  "devices": [
+    {
+      "id": "dev1",
+      "name": "我的开发板",
+      "product_id": "产品ID（OneNET 控制台 → 产品概况）",
+      "device_name": "设备名称（设备详情）",
+      "device_key": "设备密钥（设备详情 → 鉴权信息）",
+      "token": "",
+      "createdAt": 0
+    }
+  ]
+}

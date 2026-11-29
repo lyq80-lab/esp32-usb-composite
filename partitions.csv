@@ -1,0 +1,11 @@
+# Name,   Type, SubType, Offset,   Size,     Flags
+# 16MB flash
+#
+# factory 扩到 4MB：esp-sr 代码 + 现有 UI 一起放
+# model   3MB：esp-sr 的 MultiNet7 中文模型（构建时由 srmodels_bin 打包烧入）
+# storage 512KB：TF 卡不可用时的 SPI Flash 后备存储
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  0x400000,
+model,    data, spiffs,  0x410000, 0x300000,
+storage,  data, fat,     0x710000, 0x80000,
