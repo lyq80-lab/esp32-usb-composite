@@ -85,3 +85,6 @@ Desktop.ini
 
 # 编辑器 / 本机配置
 /.vscode/
+
+# 本机真实凭据（OneNET 产品ID/设备名/token）
+onenet_secret.h

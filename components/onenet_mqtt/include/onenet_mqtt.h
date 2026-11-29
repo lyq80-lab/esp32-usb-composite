@@ -27,16 +27,37 @@ extern "C" {
 /* 设备配置                                                                     */
 /* -------------------------------------------------------------------------- */
 
-#define ONENET_PID    "bJuFMqN4qX"      // 设备ID
-#define ONENET_DEV    "ESP-S3-TEST"     // 设备名称
+/* 真实凭据放在本地文件 onenet_secret.h（已在 .gitignore 里，不会上传）。
+ * 第一次使用：把 onenet_secret.example.h 复制成 onenet_secret.h，
+ * 填入自己的产品ID / 设备名 / 设备 token 即可；仓库里只保留占位值。 */
+#if defined(__has_include)
+#  if __has_include("onenet_secret.h")
+#    include "onenet_secret.h"
+#  endif
+#endif
+
+#ifndef ONENET_PID
+#define ONENET_PID    "YOUR_PRODUCT_ID"     // 产品ID（控制台 → 产品概况）
+#endif
+
+#ifndef ONENET_DEV
+#define ONENET_DEV    "YOUR_DEVICE_NAME"    // 设备名称（设备详情）
+#endif
 
 /**
- * 整串 token，示例：
- * version=2018-10-31&res=products%2FbJuFMqN4qX%2Fdevices%2FESP-S3-TEST&et=2070000000&method=sha1&sign=xxxxxxxx
+ * 设备级 token，整串形如：
+ * version=2018-10-31&res=products%2F<产品ID>%2Fdevices%2F<设备名>
+ *   &et=2070000000&method=md5&sign=xxxxxxxx
+ *
+ * 可以用 web/tools/token.js 生成，或直接填控制台给的鉴权串。
  */
-#define ONENET_TOKEN  "version=2018-10-31&res=products%2FbJuFMqN4qX%2Fdevices%2FESP-S3-TEST&et=2078656474&method=md5&sign=SOkA%2B3cRVzjO4QHUw1TNDw%3D%3D"
+#ifndef ONENET_TOKEN
+#define ONENET_TOKEN  "YOUR_DEVICE_TOKEN"
+#endif
 
+#ifndef ONENET_FW
 #define ONENET_FW     "0.4.0"   // 固件版本
+#endif
 
 /* -------------------------------------------------------------------------- */
 /* MQTT 上报                                                                    */
